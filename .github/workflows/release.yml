@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - next
 
 permissions: {}
 
@@ -25,4 +26,6 @@ jobs:
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         with:
           token: ${{ steps.app-token.outputs.token }}
-          config-file: .github/workflows/release-please-config.json
+          target-branch: ${{ github.ref_name }}
+          config-file: ${{ github.ref_name == 'next' && '.github/workflows/release-please-next-config.json' || '.github/workflows/release-please-config.json' }}
+          manifest-file: ${{ github.ref_name == 'next' && '.release-please-next-manifest.json' || '.release-please-manifest.json' }}

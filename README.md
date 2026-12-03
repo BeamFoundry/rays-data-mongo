@@ -1,5 +1,7 @@
 # BeamFoundry Rays Data Mongo
 
+[![beamfoundry](https://rays.bfdy.dev/rays-data-mongo/rays-data-mongo-bfdy.jpeg)](https://rays.bfdy.dev/rays-data-mongo/)
+
 [![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go)](https://golang.org)
 [![codecov](https://codecov.io/gh/BeamFoundry/rays-data-mongo/graph/badge.svg?token=V4ZX90ORTR)](https://codecov.io/gh/BeamFoundry/rays-data-mongo)
 
