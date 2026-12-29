@@ -59,11 +59,9 @@ var _ = Describe("MongoOtelConfiguration", func() {
 			Command:      bson.Raw{},
 		})
 		monitor.Succeeded(ctx, &event.CommandSucceededEvent{
-			CommandFinishedEvent: event.CommandFinishedEvent{
-				CommandName: "find",
-				RequestID:   requestID,
-				Duration:    time.Millisecond,
-			},
+			CommandName: "find",
+			RequestID:   requestID,
+			Duration:    time.Millisecond,
 		})
 	}
 
