@@ -64,6 +64,8 @@ func (m *mockSeqCommitSession) CommitTransaction(context.Context) error {
 	return nil
 }
 
+func (m *mockSeqCommitSession) EndSession(context.Context) {}
+
 type recordingLogSink struct {
 	messages []string
 	mu       sync.Mutex
@@ -696,6 +698,28 @@ var _ = Describe("Transaction and ClientBuilder", Ordered, func() {
 		Expect(pendFlag.Load()).To(BeFalse())
 		Expect(mgr.Commit()).To(HaveOccurred())
 		Expect(pendFlag.Load()).To(BeTrue())
+		mgr.End()
+
+		// Initial UnknownTransactionCommitResult followed by unlabeled retry error still preserves commitOutcome = true
+		canceledCtx, cancelFn := context.WithCancel(context.Background())
+		cancelFn()
+		retryMock := &mockSeqCommitSession{
+			errs: []error{
+				mongo.CommandError{
+					Message: "commit result unknown",
+					Labels:  []string{"UnknownTransactionCommitResult"},
+				},
+				errors.New("unlabeled retry failure"),
+			},
+		}
+		retrySess := NewMongoSession(canceledCtx, retryMock)
+		mgr.ExportPushSession(retrySess)
+		retryFlag, retryMarked := mgr.MarkPartialCommitHook("hook-retry-ambiguous")
+		Expect(retryMarked).To(BeTrue())
+		Expect(retryFlag.Load()).To(BeFalse())
+		Expect(mgr.Commit()).To(HaveOccurred())
+		Expect(retryMock.commitCalls).To(Equal(2))
+		Expect(retryFlag.Load()).To(BeTrue())
 		mgr.End()
 	})
 })

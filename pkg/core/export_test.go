@@ -178,8 +178,12 @@ func ExportFieldHasOmitEmpty(t reflect.Type, path []int, useJSON bool) bool {
 }
 
 // ExportBuildIDExtractor exposes buildIDExtractor for testing.
-func ExportBuildIDExtractor[T any, ID comparable](useJSON bool) repo.IDExtractor[T, ID] {
-	return buildIDExtractor[T, ID](useJSON)
+func ExportBuildIDExtractor[T any, ID comparable](coll ...*mongo.Collection) repo.IDExtractor[T, ID] {
+	var c *mongo.Collection
+	if len(coll) > 0 {
+		c = coll[0]
+	}
+	return buildIDExtractor[T, ID](c)
 }
 
 // ExportBuildStandaloneEvictFn exposes buildStandaloneEvictFn for testing.

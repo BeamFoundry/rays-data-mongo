@@ -169,6 +169,9 @@ func (this *MongoSession) Commit() Error {
 		return NewError("TransactionError", "Transaction already finalized")
 	}
 	err := this.session.CommitTransaction(this.ctx)
+	if isUnknownTransactionCommitResult(err) && this.commitOutcome != nil {
+		this.commitOutcome.Store(true)
+	}
 	if err != nil && isUnknownTransactionCommitResult(err) && this.ctx.Err() != nil {
 		retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()

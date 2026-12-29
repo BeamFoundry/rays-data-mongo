@@ -9,6 +9,7 @@ import (
 
 	"github.com/testcontainers/testcontainers-go"
 	container "github.com/testcontainers/testcontainers-go/modules/mongodb"
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -70,6 +71,16 @@ func (jsonTagIDDoc) CollectionName() string {
 type ptrIDDoc struct {
 	ID   *string `bson:"_id,omitempty"`
 	Name string  `bson:"name"`
+}
+
+type mismatchedMarshalIDDoc struct {
+	ID   string `bson:"_id"`
+	Name string `bson:"name"`
+}
+
+func (m mismatchedMarshalIDDoc) MarshalBSON() ([]byte, error) {
+	//nolint:wrapcheck // Test helper simulating custom MarshalBSON rewriting _id
+	return bson.Marshal(bson.M{"_id": "lower-" + m.ID, "name": m.Name})
 }
 
 type InlineIDStruct struct {
@@ -394,10 +405,10 @@ var _ = Describe("Repository Caching Helpers", func() {
 		Expect(ExportFieldHasOmitEmpty(reflect.TypeFor[noIDDoc](), nil, false)).To(BeFalse())
 
 		// buildIDExtractor: no _id field
-		Expect(ExportBuildIDExtractor[noIDDoc, string](false)).To(BeNil())
+		Expect(ExportBuildIDExtractor[noIDDoc, string]()).To(BeNil())
 
 		// buildIDExtractor: explicit non-omitempty zero value IS extractable
-		expExt := ExportBuildIDExtractor[explicitZeroIDDoc, string](false)
+		expExt := ExportBuildIDExtractor[explicitZeroIDDoc, string]()
 		Expect(expExt).NotTo(BeNil())
 		_, ok := expExt(nil)
 		Expect(ok).To(BeFalse())
@@ -409,7 +420,7 @@ var _ = Describe("Repository Caching Helpers", func() {
 		Expect(id).To(Equal("abc"))
 
 		// buildIDExtractor: omitempty zero value is NOT extractable
-		omitExt := ExportBuildIDExtractor[omitEmptyZeroIDDoc, string](false)
+		omitExt := ExportBuildIDExtractor[omitEmptyZeroIDDoc, string]()
 		_, ok = omitExt(&omitEmptyZeroIDDoc{ID: ""})
 		Expect(ok).To(BeFalse())
 		id, ok = omitExt(&omitEmptyZeroIDDoc{ID: "xyz"})
@@ -417,7 +428,7 @@ var _ = Describe("Repository Caching Helpers", func() {
 		Expect(id).To(Equal("xyz"))
 
 		// buildIDExtractor: ObjectID zero is NOT extractable
-		oidExt := ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false)
+		oidExt := ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID]()
 		_, ok = oidExt(&cacheTestDoc{})
 		Expect(ok).To(BeFalse())
 		genOID := primitive.NewObjectID()
@@ -426,26 +437,31 @@ var _ = Describe("Repository Caching Helpers", func() {
 		Expect(gotOID).To(Equal(genOID))
 
 		// buildIDExtractor: wrong K type returns false
-		wrongExt := ExportBuildIDExtractor[cacheTestDoc, uint64](false)
+		wrongExt := ExportBuildIDExtractor[cacheTestDoc, uint64]()
 		_, ok = wrongExt(&cacheTestDoc{ID: genOID})
 		Expect(ok).To(BeFalse())
 
 		// buildIDExtractor: pointer ID field (nil, non-nil as value K, non-nil as ptr K)
-		ptrValExt := ExportBuildIDExtractor[ptrIDDoc, string](false)
+		ptrValExt := ExportBuildIDExtractor[ptrIDDoc, string]()
 		_, ok = ptrValExt(&ptrIDDoc{})
 		Expect(ok).To(BeFalse())
 		sVal := "p1"
 		gotS, ok := ptrValExt(&ptrIDDoc{ID: &sVal})
 		Expect(ok).To(BeTrue())
 		Expect(gotS).To(Equal("p1"))
-		ptrKeyExt := ExportBuildIDExtractor[ptrIDDoc, *string](false)
+		ptrKeyExt := ExportBuildIDExtractor[ptrIDDoc, *string]()
 		gotP, ok := ptrKeyExt(&ptrIDDoc{ID: &sVal})
 		Expect(ok).To(BeTrue())
 		Expect(gotP).To(Equal(&sVal))
 
 		// buildIDExtractor: nil inline struct pointer
-		inlineExt := ExportBuildIDExtractor[inlinePtrIDDoc, string](false)
+		inlineExt := ExportBuildIDExtractor[inlinePtrIDDoc, string]()
 		_, ok = inlineExt(&inlinePtrIDDoc{})
+		Expect(ok).To(BeFalse())
+
+		// buildIDExtractor: custom MarshalBSON rewriting _id returns false so invalidation fallback runs
+		mismatchExt := ExportBuildIDExtractor[mismatchedMarshalIDDoc, string]()
+		_, ok = mismatchExt(&mismatchedMarshalIDDoc{ID: "A", Name: "alice"})
 		Expect(ok).To(BeFalse())
 
 		// buildStandaloneEvictFn
@@ -564,7 +580,7 @@ var _ = Describe("Repository Caching Helpers", func() {
 		// non-nil object with nil idExtractor triggers Clear -> logs warn on closed cache
 		ExportInvalidateEntityCacheIfNeeded(context.Background(), &r, &cacheTestDoc{Name: "x"})
 		// non-nil idExtractor returning false triggers Clear -> logs warn on closed cache
-		ExportSetRepoCacheState(&r, failTxMgr, nil, logger, closedRC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false))
+		ExportSetRepoCacheState(&r, failTxMgr, nil, logger, closedRC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID]())
 		ExportInvalidateEntityCacheIfNeeded(context.Background(), &r, &cacheTestDoc{Name: "no-id"})
 		ExportSetRepoCacheState(&r, failTxMgr, nil, logger, closedRC, nil)
 		// invalidateAllAfterDelete triggers InvalidateAll -> logs warn on closed cache
@@ -841,6 +857,42 @@ var _ = Describe("MongoRepository Caching Integration", Ordered, func() {
 		Expect(r.Delete(d1)).NotTo(HaveOccurred())
 		Expect(r.DeleteById(d2.ID)).NotTo(HaveOccurred())
 
+		// SaveAll partial bulk-write error conservatively invalidates cache (unique index violation on 2nd doc)
+		_, idxErr := r.EnsureIndexes(context.Background(), mongo.IndexModel{
+			Keys:    bson.D{{Key: "name", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		})
+		Expect(idxErr).NotTo(HaveOccurred())
+		first, err := r.Save(&cacheTestDoc{Name: "bulk-first", Role: "u"})
+		Expect(err).NotTo(HaveOccurred())
+		_, err = r.Save(&cacheTestDoc{Name: "bulk-dup", Role: "u"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(r.FindById(first.ID).IsPresent()).To(BeTrue())
+		first.Name = "bulk-first-updated"
+		_, bulkErr := r.SaveAll([]*cacheTestDoc{first, {Name: "bulk-dup", Role: "u"}})
+		Expect(bulkErr).To(HaveOccurred())
+		reloaded, ok := r.FindById(first.ID).Get()
+		Expect(ok).To(BeTrue())
+		Expect(reloaded.Name).To(Equal("bulk-first-updated"))
+
+		// Partial bulk-write invalidation failure on closed cache logs warning without masking write error
+		closedBulkCM := cache.NewCacheManager(
+			&cache.ManagerConfig{Defaults: cachecore.DefaultCacheConfig()},
+			nil,
+			nil,
+			OptionalEmpty[cachecore.InvalidationBus](),
+			nil,
+			GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"),
+		)
+		txMgrBulk := GetBeamScopedInstance[TransactionManager]()
+		closedBulkRC, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*cachedDocRepo](), closedBulkCM, txMgrBulk, nil)
+		Expect(rcErr).NotTo(HaveOccurred())
+		Expect(closedBulkCM.Close()).NotTo(HaveOccurred())
+		var warnRepo cachedDocRepo
+		ExportSetRepoCacheState(&warnRepo.MongoRepository, txMgrBulk, newMgr(dbA, txMgrBulk), GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"), closedBulkRC, nil)
+		_, warnBulkErr := warnRepo.SaveAll([]*cacheTestDoc{{Name: "bulk-dup", Role: "u"}})
+		Expect(warnBulkErr).To(HaveOccurred())
+
 		// Derived deleteBy...: untagged auto-invalidates, CacheSkip does not, CacheEvict evicts target key
 		_, err = r.Save(&cacheTestDoc{Name: "dave", Role: "temp", Active: true})
 		Expect(err).NotTo(HaveOccurred())
@@ -1034,12 +1086,12 @@ var _ = Describe("MongoRepository Caching Integration", Ordered, func() {
 		isoA := &isolatedSplitDocRepoA{}
 		isoB := &isolatedSplitDocRepoB{}
 		logger := GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core")
-		rcA, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*isolatedSplitDocRepoA](), cm, txMgr, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false))
+		rcA, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*isolatedSplitDocRepoA](), cm, txMgr, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
 		Expect(rcErr).NotTo(HaveOccurred())
-		rcB, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*isolatedSplitDocRepoB](), cm, txMgr, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false))
+		rcB, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*isolatedSplitDocRepoB](), cm, txMgr, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbB.Collection("cache_test_docs")))
 		Expect(rcErr).NotTo(HaveOccurred())
-		ExportSetRepoCacheState(&isoA.MongoRepository, txMgr, mgrA, logger, rcA, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false))
-		ExportSetRepoCacheState(&isoB.MongoRepository, txMgr, mgrB, logger, rcB, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](false))
+		ExportSetRepoCacheState(&isoA.MongoRepository, txMgr, mgrA, logger, rcA, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
+		ExportSetRepoCacheState(&isoB.MongoRepository, txMgr, mgrB, logger, rcB, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbB.Collection("cache_test_docs")))
 
 		docA, err := isoA.Save(&cacheTestDoc{Name: "p-a-1"})
 		Expect(err).NotTo(HaveOccurred())

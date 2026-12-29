@@ -330,12 +330,12 @@ func (this *MongoRepository[T, K]) FindById(id K) Optional[*T] {
 	if this.repoCache == nil || this.txProvider.ShouldBypassRead(this.repoCache.Metadata().TxAware) {
 		return this.findByIdDirect(tx, coll, id)
 	}
+	ms := tx.Get()
+	if sessErr := ms.Validate(); sessErr != nil {
+		tx.SetError(sessErr)
+		return OptionalEmpty[*T]()
+	}
 	val, err := this.repoCache.EntityCache().GetOrLoad(this.currentContext(), id, func(loadCtx context.Context) (Optional[*T], Error) {
-		ms := tx.Get()
-		if sessErr := ms.Validate(); sessErr != nil {
-			tx.SetError(sessErr)
-			return OptionalEmpty[*T](), &dbLoadError{baseError: sessErr}
-		}
 		execCtx := mergeLoadContext(loadCtx, ms)
 		res, dbErr := this.findByIdDB(execCtx, tx, coll, id)
 		if dbErr != nil {
@@ -635,7 +635,7 @@ func (this *MongoRepository[T, K]) Save(object *T) (*T, Error) {
 	return this.saveDB(object)
 }
 
-func (this *MongoRepository[T, K]) saveAllDB(objects []*T) ([]*T, Error) {
+func (this *MongoRepository[T, K]) saveAllDB(objects []*T, bulkExecuted *bool) ([]*T, Error) {
 	if len(objects) == 0 {
 		return objects, nil
 	}
@@ -727,6 +727,9 @@ func (this *MongoRepository[T, K]) saveAllDB(objects []*T) ([]*T, Error) {
 		}
 	}
 
+	if bulkExecuted != nil {
+		*bulkExecuted = true
+	}
 	if _, driverErr := coll.BulkWrite(ctx, models); driverErr != nil {
 		return nil, this.recordError(NewWrappedError("MongoError", driverErr))
 	}
@@ -736,16 +739,28 @@ func (this *MongoRepository[T, K]) saveAllDB(objects []*T) ([]*T, Error) {
 // SaveAll inserts or upserts a slice of documents using a single MongoDB bulk write.
 func (this *MongoRepository[T, K]) SaveAll(objects []*T) ([]*T, Error) {
 	if this.repoCache != nil {
-		saved, err := this.repoCache.SaveAll(objects, this.saveAllDB)
+		var bulkExecuted bool
+		saved, err := this.repoCache.SaveAll(objects, func(items []*T) ([]*T, Error) {
+			return this.saveAllDB(items, &bulkExecuted)
+		})
+		ctx := this.currentContext()
 		if err != nil {
+			if bulkExecuted {
+				meta := this.repoCache.Metadata()
+				if cacheErr := this.txProvider.DeferOrRun(ctx, meta.TxAware, func(c context.Context) Error {
+					return this.repoCache.InvalidateAll(c)
+				}); cacheErr != nil {
+					this.logger.WarnContext(ctx, "Partial bulk write cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+				}
+				this.registerPartialCommitInvalidation(ctx, this.tx())
+			}
 			return nil, err
 		}
-		ctx := this.currentContext()
 		this.invalidateEntityCacheIfNeeded(ctx, saved...)
 		this.registerPartialCommitInvalidation(ctx, this.tx())
 		return saved, nil
 	}
-	return this.saveAllDB(objects)
+	return this.saveAllDB(objects, nil)
 }
 
 // EnsureIndexes creates the provided MongoDB indexes on the repository's collection.
@@ -862,7 +877,7 @@ func (this *MongoRepository[T, K]) PostConstruct(parent any) Error {
 			if regErr := registerCacheRegions(cm, resolveDatabaseIdentity(this.transactionManager), &cacheMeta, cachedFields, reflectType.String()); regErr != nil {
 				return regErr
 			}
-			this.idExtractor = buildIDExtractor[T, K](collectionUseJSONStructTags(this.Collection()))
+			this.idExtractor = buildIDExtractor[T, K](this.Collection())
 			rc, err := repo.NewRepositoryCache[T, K](reflectType, cm, this.txManager, this.idExtractor)
 			if err != nil {
 				return err

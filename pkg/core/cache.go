@@ -219,7 +219,8 @@ func fieldHasOmitEmpty(t reflect.Type, path []int, useJSON bool) bool {
 	return false
 }
 
-func buildIDExtractor[T any, ID comparable](useJSON bool) repo.IDExtractor[T, ID] {
+func buildIDExtractor[T any, ID comparable](coll *mongo.Collection) repo.IDExtractor[T, ID] {
+	useJSON := collectionUseJSONStructTags(coll)
 	entityType := reflect.TypeFor[T]()
 	path := findIDPath(entityType, useJSON)
 	if len(path) == 0 {
@@ -248,13 +249,23 @@ func buildIDExtractor[T any, ID comparable](useJSON bool) repo.IDExtractor[T, ID
 		if omitEmpty && val.IsZero() {
 			return zero, false
 		}
+		var (
+			extracted ID
+			matched   bool
+		)
 		if id, ok := idField.Interface().(ID); ok {
-			return id, true
+			extracted, matched = id, true
+		} else if id, ok := val.Interface().(ID); ok {
+			extracted, matched = id, true
 		}
-		if id, ok := val.Interface().(ID); ok {
-			return id, true
+		if !matched {
+			return zero, false
 		}
-		return zero, false
+		st, encErr := entityIDStatus(coll, entity)
+		if encErr != nil || !st.hasEncoded || !reflect.DeepEqual(st.val, val.Interface()) {
+			return zero, false
+		}
+		return extracted, true
 	}
 }
 

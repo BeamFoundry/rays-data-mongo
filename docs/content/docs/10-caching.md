@@ -111,21 +111,26 @@ placeholders and direct config object binding (see the `rays-cache` documentatio
 
 When `Cacheable` is enabled, `MongoRepository[T, K]` automatically coordinates caching across base CRUD methods:
 
-* **`FindById(id)`**: Uses singleflight `GetOrLoad` against the entity cache while preserving custom `MongoTransactional`
-  context values, deadlines, and any active `mongo.Session`. Genuine `mongo.ErrNoDocuments` misses can be negative-cached
-  when `CacheNil:"true"`, while database/session/connection errors are **never** negative-cached and do not double-query
-  MongoDB. If the database is not configured (`Collection() == nil`), `FindById` returns empty without caching. If the
-  cache backend itself errors (e.g. closed cache or `FAIL_CLOSED` L2 failure), `FindById` falls back to MongoDB.
+* **`FindById(id)`**: Captures the provider `MongoSession` on the calling goroutine before entering singleflight
+  `GetOrLoad` so custom `MongoTransactional` context values, deadlines, and any active `mongo.Session` are preserved.
+  Genuine `mongo.ErrNoDocuments` misses can be negative-cached when `CacheNil:"true"`, while database/session/connection
+  errors are **never** negative-cached and do not double-query MongoDB. If the database is not configured
+  (`Collection() == nil`), `FindById` returns empty without caching. If the cache backend itself errors (e.g. closed
+  cache or `FAIL_CLOSED` L2 failure), `FindById` falls back to MongoDB.
 * **`ExistsById(id)`**: Routes through `RepositoryCache.ExistsById`, serving `true` immediately on entity-cache hit
   (when not bypassed by an active transaction) and falling back to MongoDB on miss or active transaction.
 * **`FindAll()` & `Count()`**: Remain uncached pass-throughs to MongoDB to avoid unbounded collection caching.
 * **`Save(object)` & `SaveAll(objects)`**: Extracts entity `_id` values automatically according to MongoDB BSON rules
-  (respecting `bson` / `json` struct tags, `UseJSONStructTags`, and `bson:",inline"` structs). `primitive.NilObjectID`,
-  nil pointer `_id` fields, and `omitempty` zero values are treated as unextractable and fall back to invalidating the
-  entity cache (preserving post-commit timing inside transactions). Explicit non-`omitempty` zero values (such as `""`
-  or `0`) are extracted as valid cache keys matching `MongoRepository`'s upsert semantics. For high-concurrency
-  non-transactional updates to the same document, set `SaveMode:"INVALIDATE"` on `Cacheable` so out-of-order writers
-  cannot overwrite a newer cached snapshot with an older one.
+  (respecting `bson` / `json` struct tags, `UseJSONStructTags`, `bson:",inline"` structs, and verifying the serialized
+  `_id` via the collection's BSON encoding so custom `MarshalBSON` transformations never cache under a mismatched key).
+  `primitive.NilObjectID`, nil pointer `_id` fields, `omitempty` zero values, and mismatched serialized `_id` values are
+  treated as unextractable and fall back to invalidating the entity cache (preserving post-commit timing inside
+  transactions). Explicit non-`omitempty` zero values (such as `""` or `0`) are extracted as valid cache keys matching
+  `MongoRepository`'s upsert semantics. If `SaveAll`'s `BulkWrite` returns an error after execution starts (potentially
+  partial progress outside a transaction), affected caches are conservatively invalidated (transaction-aware) while
+  preserving the original write error. For high-concurrency non-transactional updates to the same document, set
+  `SaveMode:"INVALIDATE"` on `Cacheable` so out-of-order writers cannot overwrite a newer cached snapshot with an older
+  one.
 * **`Delete(object)` & `DeleteById(id)`**: Evicts the deleted document from the entity cache and clears all linked
   query caches.
 
