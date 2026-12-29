@@ -227,6 +227,11 @@ func encodedIDMatches(coll *mongo.Collection, docBytes []byte, fieldVal any) boo
 		return false
 	}
 	got := bson.Raw(docBytes).Lookup(bsonIDField)
+	if got.Type == bson.TypeDateTime && reflect.TypeOf(fieldVal).Kind() == reflect.Struct {
+		// BSON datetimes truncate sub-millisecond precision and strip timezone info,
+		// so distinct Go time.Time cache keys can map to the same MongoDB _id.
+		return false
+	}
 	want := bson.Raw(expectedBytes).Lookup(bsonIDField)
 	return got.Type == want.Type && bytes.Equal(got.Value, want.Value)
 }

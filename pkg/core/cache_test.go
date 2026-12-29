@@ -81,6 +81,11 @@ type namedStringIDDoc struct {
 	Name string        `bson:"name"`
 }
 
+type timeIDDoc struct {
+	ID   time.Time `bson:"_id"`
+	Name string    `bson:"name"`
+}
+
 type intIDDoc struct {
 	Name string `bson:"name"`
 	ID   int    `bson:"_id"`
@@ -498,6 +503,11 @@ var _ = Describe("Repository Caching Helpers", func() {
 		gotNamedID, ok := namedExt(&namedStringIDDoc{ID: "user-1", Name: "n"})
 		Expect(ok).To(BeTrue())
 		Expect(gotNamedID).To(Equal(namedStringID("user-1")))
+
+		// buildIDExtractor: lossy time.Time IDs stay unextractable so fallback invalidation prevents stale keys
+		timeExt := ExportBuildIDExtractor[timeIDDoc, time.Time]()
+		_, ok = timeExt(&timeIDDoc{ID: time.Date(2026, 12, 29, 0, 0, 0, 1, time.UTC), Name: "t"})
+		Expect(ok).To(BeFalse())
 
 		// buildIDExtractor: field that fails direct BSON marshaling returns false cleanly
 		failFieldExt := ExportBuildIDExtractor[failingMarshalIDDoc, failingMarshalField]()
@@ -922,18 +932,87 @@ var _ = Describe("MongoRepository Caching Integration", Ordered, func() {
 
 		// Partial bulk-write recovery detaches from canceled request context so L2/L1 invalidation still completes
 		fakeL2 := cachetesting.NewFakeL2Store("fake:primary", nil)
-		canceledL2CM := newTestCacheManager(&fakeL2Engine{store: fakeL2})
+		l2Cfg := cachecore.DefaultCacheConfig()
+		l2Cfg.TTL = 5 * time.Minute
+		l2Cfg.L2.Provider = "fake:primary"
+		canceledL2CM := cache.NewCacheManager(
+			&cache.ManagerConfig{Defaults: l2Cfg},
+			map[string]cachecore.L2StoreEngine{"fake": &fakeL2Engine{store: fakeL2}},
+			nil,
+			OptionalEmpty[cachecore.InvalidationBus](),
+			nil,
+			GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"),
+		)
+		DeferCleanup(func() {
+			Expect(canceledL2CM.Close()).NotTo(HaveOccurred())
+		})
 		txMgrBulk := GetBeamScopedInstance[TransactionManager]()
 		canceledL2RC, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*cachedDocRepo](), canceledL2CM, txMgrBulk, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
 		Expect(rcErr).NotTo(HaveOccurred())
 		var cancelBulkRepo cachedDocRepo
 		ExportSetRepoCacheState(&cancelBulkRepo.MongoRepository, txMgrBulk, newMgr(dbA, txMgrBulk), GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"), canceledL2RC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
-		canceledCtx, cancelBulkFn := context.WithCancel(context.Background())
-		cancelBulkFn()
+
+		cancelDoc, err := cancelBulkRepo.Save(&cacheTestDoc{Name: "bulk-cancel-old", Role: "u"})
+		Expect(err).NotTo(HaveOccurred())
+		// Warm both L1 and L2 with "bulk-cancel-old"
+		warmed, ok := cancelBulkRepo.FindById(cancelDoc.ID).Get()
+		Expect(ok).To(BeTrue())
+		Expect(warmed.Name).To(Equal("bulk-cancel-old"))
+
+		// Cancel request context right after partial bulk progress so SaveAll fails while doc 1 is updated
+		cancelDoc.Name = "bulk-cancel-new"
+		var cancelBulkFn context.CancelFunc
+		var canceledCtx context.Context
+		canceledCtx, cancelBulkFn = context.WithCancel(context.Background())
+		var hookArmed atomic.Bool
+		hookClient, err := NewMongoClientBuilder().
+			WithHost(mongoHost).
+			WithPort(mongoPort).
+			WithDirectConnection(true).
+			WithOptions(func(opts *options.ClientOptions) {
+				opts.SetMonitor(&event.CommandMonitor{
+					Succeeded: func(_ context.Context, evt *event.CommandSucceededEvent) {
+						if hookArmed.Load() && evt.CommandName == "update" {
+							cancelBulkFn()
+						}
+					},
+				})
+			}).
+			Build(context.Background())
+		Expect(err).NotTo(HaveOccurred())
+		DeferCleanup(func() {
+			_ = hookClient.Disconnect(context.Background())
+		})
+		hookDB := hookClient.Database(dbA.Name())
+		ExportSetRepoCacheState(&cancelBulkRepo.MongoRepository, txMgrBulk, newMgr(hookDB, txMgrBulk), GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"), canceledL2RC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](hookDB.Collection("cache_test_docs")))
+
+		hookArmed.Store(true)
 		txMgrBulk.SetContext(canceledCtx)
-		_, cancelBulkErr := cancelBulkRepo.SaveAll([]*cacheTestDoc{{Name: "bulk-dup", Role: "u"}})
+		_, cancelBulkErr := cancelBulkRepo.SaveAll([]*cacheTestDoc{cancelDoc, {Name: "bulk-dup", Role: "u"}})
+		hookArmed.Store(false)
 		txMgrBulk.ClearContext()
 		Expect(cancelBulkErr).To(HaveOccurred())
+
+		// A fresh CacheManager sharing the same L2 store proves L2 generation was bumped despite the canceled request context.
+		// Without context.WithoutCancel, L2 Clear aborts on ctx.Done() and this read returns stale "bulk-cancel-old".
+		verifyL2CM := cache.NewCacheManager(
+			&cache.ManagerConfig{Defaults: l2Cfg},
+			map[string]cachecore.L2StoreEngine{"fake": &fakeL2Engine{store: fakeL2}},
+			nil,
+			OptionalEmpty[cachecore.InvalidationBus](),
+			nil,
+			GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"),
+		)
+		DeferCleanup(func() {
+			Expect(verifyL2CM.Close()).NotTo(HaveOccurred())
+		})
+		verifyL2RC, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*cachedDocRepo](), verifyL2CM, txMgrBulk, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
+		Expect(rcErr).NotTo(HaveOccurred())
+		var verifyRepo cachedDocRepo
+		ExportSetRepoCacheState(&verifyRepo.MongoRepository, txMgrBulk, newMgr(dbA, txMgrBulk), GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"), verifyL2RC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
+		afterCancel, ok := verifyRepo.FindById(cancelDoc.ID).Get()
+		Expect(ok).To(BeTrue())
+		Expect(afterCancel.Name).To(Equal("bulk-cancel-new"))
 
 		// Partial bulk-write invalidation failure on closed cache logs warning without masking write error
 		closedBulkCM := cache.NewCacheManager(

@@ -123,9 +123,10 @@ When `Cacheable` is enabled, `MongoRepository[T, K]` automatically coordinates c
 * **`Save(object)` & `SaveAll(objects)`**: Extracts entity `_id` values automatically according to MongoDB BSON rules
   (respecting `bson` / `json` struct tags, `UseJSONStructTags`, `bson:",inline"` structs, and verifying the serialized
   `_id` via the collection's BSON encoding so custom `MarshalBSON` transformations never cache under a mismatched key).
-  `primitive.NilObjectID`, nil pointer `_id` fields, `omitempty` zero values, and mismatched serialized `_id` values are
-  treated as unextractable and fall back to invalidating the entity cache (preserving post-commit timing inside
-  transactions). Explicit non-`omitempty` zero values (such as `""` or `0`) are extracted as valid cache keys matching
+  `primitive.NilObjectID`, nil pointer `_id` fields, `omitempty` zero values, lossy BSON datetime struct IDs (such as
+  `time.Time`, where sub-millisecond precision and timezones are dropped by BSON), and mismatched serialized `_id`
+  values are treated as unextractable and fall back to invalidating the entity cache (preserving post-commit timing
+  inside transactions). Explicit non-`omitempty` zero values (such as `""` or `0`) are extracted as valid cache keys matching
   `MongoRepository`'s upsert semantics. If `SaveAll`'s `BulkWrite` returns an error after execution starts (potentially
   partial progress outside a transaction), affected caches are conservatively invalidated (transaction-aware) while
   preserving the original write error. For high-concurrency non-transactional updates to the same document, set
