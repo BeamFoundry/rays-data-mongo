@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"reflect"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 
@@ -219,6 +221,16 @@ func fieldHasOmitEmpty(t reflect.Type, path []int, useJSON bool) bool {
 	return false
 }
 
+func encodedIDMatches(coll *mongo.Collection, docBytes []byte, fieldVal any) bool {
+	expectedBytes, err := marshalWithCollection(coll, bson.D{{Key: bsonIDField, Value: fieldVal}})
+	if err != nil {
+		return false
+	}
+	got := bson.Raw(docBytes).Lookup(bsonIDField)
+	want := bson.Raw(expectedBytes).Lookup(bsonIDField)
+	return got.Type == want.Type && bytes.Equal(got.Value, want.Value)
+}
+
 func buildIDExtractor[T any, ID comparable](coll *mongo.Collection) repo.IDExtractor[T, ID] {
 	useJSON := collectionUseJSONStructTags(coll)
 	entityType := reflect.TypeFor[T]()
@@ -262,7 +274,7 @@ func buildIDExtractor[T any, ID comparable](coll *mongo.Collection) repo.IDExtra
 			return zero, false
 		}
 		st, encErr := entityIDStatus(coll, entity)
-		if encErr != nil || !st.hasEncoded || !reflect.DeepEqual(st.val, val.Interface()) {
+		if encErr != nil || !st.hasEncoded || !encodedIDMatches(coll, st.docBytes, val.Interface()) {
 			return zero, false
 		}
 		return extracted, true

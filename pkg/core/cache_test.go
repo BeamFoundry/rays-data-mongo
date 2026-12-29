@@ -10,6 +10,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	container "github.com/testcontainers/testcontainers-go/modules/mongodb"
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/bsontype"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/event"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -71,6 +72,34 @@ func (jsonTagIDDoc) CollectionName() string {
 type ptrIDDoc struct {
 	ID   *string `bson:"_id,omitempty"`
 	Name string  `bson:"name"`
+}
+
+type namedStringID string
+
+type namedStringIDDoc struct {
+	ID   namedStringID `bson:"_id"`
+	Name string        `bson:"name"`
+}
+
+type intIDDoc struct {
+	Name string `bson:"name"`
+	ID   int    `bson:"_id"`
+}
+
+type failingMarshalField struct{}
+
+func (failingMarshalField) MarshalBSONValue() (bsontype.Type, []byte, error) {
+	return bsontype.Type(0), nil, errors.New("marshal failed")
+}
+
+type failingMarshalIDDoc struct {
+	ID   failingMarshalField `bson:"_id"`
+	Name string              `bson:"name"`
+}
+
+func (m failingMarshalIDDoc) MarshalBSON() ([]byte, error) {
+	//nolint:wrapcheck // Test helper encoding a valid _id while the field itself fails direct BSON marshaling
+	return bson.Marshal(bson.M{"_id": "ok", "name": m.Name})
 }
 
 type mismatchedMarshalIDDoc struct {
@@ -457,6 +486,22 @@ var _ = Describe("Repository Caching Helpers", func() {
 		// buildIDExtractor: nil inline struct pointer
 		inlineExt := ExportBuildIDExtractor[inlinePtrIDDoc, string]()
 		_, ok = inlineExt(&inlinePtrIDDoc{})
+		Expect(ok).To(BeFalse())
+
+		// buildIDExtractor: int and named-string IDs match BSON-encoded _id despite Go/decoded type difference
+		intExt := ExportBuildIDExtractor[intIDDoc, int]()
+		gotIntID, ok := intExt(&intIDDoc{ID: 42, Name: "n"})
+		Expect(ok).To(BeTrue())
+		Expect(gotIntID).To(Equal(42))
+
+		namedExt := ExportBuildIDExtractor[namedStringIDDoc, namedStringID]()
+		gotNamedID, ok := namedExt(&namedStringIDDoc{ID: "user-1", Name: "n"})
+		Expect(ok).To(BeTrue())
+		Expect(gotNamedID).To(Equal(namedStringID("user-1")))
+
+		// buildIDExtractor: field that fails direct BSON marshaling returns false cleanly
+		failFieldExt := ExportBuildIDExtractor[failingMarshalIDDoc, failingMarshalField]()
+		_, ok = failFieldExt(&failingMarshalIDDoc{Name: "x"})
 		Expect(ok).To(BeFalse())
 
 		// buildIDExtractor: custom MarshalBSON rewriting _id returns false so invalidation fallback runs
@@ -875,6 +920,21 @@ var _ = Describe("MongoRepository Caching Integration", Ordered, func() {
 		Expect(ok).To(BeTrue())
 		Expect(reloaded.Name).To(Equal("bulk-first-updated"))
 
+		// Partial bulk-write recovery detaches from canceled request context so L2/L1 invalidation still completes
+		fakeL2 := cachetesting.NewFakeL2Store("fake:primary", nil)
+		canceledL2CM := newTestCacheManager(&fakeL2Engine{store: fakeL2})
+		txMgrBulk := GetBeamScopedInstance[TransactionManager]()
+		canceledL2RC, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*cachedDocRepo](), canceledL2CM, txMgrBulk, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
+		Expect(rcErr).NotTo(HaveOccurred())
+		var cancelBulkRepo cachedDocRepo
+		ExportSetRepoCacheState(&cancelBulkRepo.MongoRepository, txMgrBulk, newMgr(dbA, txMgrBulk), GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"), canceledL2RC, ExportBuildIDExtractor[cacheTestDoc, primitive.ObjectID](dbA.Collection("cache_test_docs")))
+		canceledCtx, cancelBulkFn := context.WithCancel(context.Background())
+		cancelBulkFn()
+		txMgrBulk.SetContext(canceledCtx)
+		_, cancelBulkErr := cancelBulkRepo.SaveAll([]*cacheTestDoc{{Name: "bulk-dup", Role: "u"}})
+		txMgrBulk.ClearContext()
+		Expect(cancelBulkErr).To(HaveOccurred())
+
 		// Partial bulk-write invalidation failure on closed cache logs warning without masking write error
 		closedBulkCM := cache.NewCacheManager(
 			&cache.ManagerConfig{Defaults: cachecore.DefaultCacheConfig()},
@@ -884,7 +944,6 @@ var _ = Describe("MongoRepository Caching Integration", Ordered, func() {
 			nil,
 			GetContainer().LoggerForPackage("github.com/BeamFoundry/rays-data-mongo/pkg/core"),
 		)
-		txMgrBulk := GetBeamScopedInstance[TransactionManager]()
 		closedBulkRC, rcErr := repo.NewRepositoryCache[cacheTestDoc, primitive.ObjectID](reflect.TypeFor[*cachedDocRepo](), closedBulkCM, txMgrBulk, nil)
 		Expect(rcErr).NotTo(HaveOccurred())
 		Expect(closedBulkCM.Close()).NotTo(HaveOccurred())

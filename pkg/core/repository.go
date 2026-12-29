@@ -747,12 +747,15 @@ func (this *MongoRepository[T, K]) SaveAll(objects []*T) ([]*T, Error) {
 		if err != nil {
 			if bulkExecuted {
 				meta := this.repoCache.Metadata()
-				if cacheErr := this.txProvider.DeferOrRun(ctx, meta.TxAware, func(c context.Context) Error {
-					return this.repoCache.InvalidateAll(c)
+				detachedCtx := context.WithoutCancel(ctx)
+				if cacheErr := this.txProvider.DeferOrRun(detachedCtx, meta.TxAware, func(c context.Context) Error {
+					invCtx, cancel := context.WithTimeout(c, partialCommitInvalidationTimeout)
+					defer cancel()
+					return this.repoCache.InvalidateAll(invCtx)
 				}); cacheErr != nil {
-					this.logger.WarnContext(ctx, "Partial bulk write cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+					this.logger.WarnContext(detachedCtx, "Partial bulk write cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
 				}
-				this.registerPartialCommitInvalidation(ctx, this.tx())
+				this.registerPartialCommitInvalidation(detachedCtx, this.tx())
 			}
 			return nil, err
 		}
