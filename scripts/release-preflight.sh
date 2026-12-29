@@ -180,8 +180,10 @@ expand_acknowledged_shas() {
 
 # Print paths changed by a merge commit relative to an automatic remerge.
 # Uses `git show --remerge-diff` for 2-parent merges (excluding clean automatic
-# same-file merges while detecting conflict resolutions and manual/evil edits),
-# falling back to `git diff-tree --cc` for octopus merges (>2 parents).
+# same-file merges while detecting conflict resolutions and manual/evil edits).
+# For octopus merges (>2 parents), `git diff-tree --cc` cannot detect edits that
+# match any single parent, so emit a sentinel if `--cc` is empty to require
+# explicit acknowledgment.
 merge_resolution_files() {
 	local sha="$1"
 	local parents_line
@@ -193,10 +195,16 @@ merge_resolution_files() {
 	local -a parts
 	read -r -a parts <<< "$parents_line"
 	if (( ${#parts[@]} > 3 )); then
-		git diff-tree --cc --no-commit-id -r --name-only "$sha" | sed '/^[[:space:]]*$/d' || {
+		local cc_files
+		cc_files="$(git diff-tree --cc --no-commit-id -r --name-only "$sha" | sed '/^[[:space:]]*$/d')" || {
 			echo "ERROR: 'git diff-tree --cc' failed for octopus merge commit '${sha}'." >&2
 			return 1
 		}
+		if [[ -n "$cc_files" ]]; then
+			printf '%s\n' "$cc_files"
+		else
+			printf '%s\n' '<octopus-merge>'
+		fi
 		return 0
 	fi
 
@@ -443,9 +451,9 @@ check_gomod_regressions() {
 
 print_commits_since_last_tag() {
 	local last_tag
-	last_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+	last_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
 	if [[ -z "$last_tag" ]]; then
-		echo "No previous tag found reachable from HEAD."
+		echo "No previous root release tag found reachable from HEAD."
 		return
 	fi
 	local count
