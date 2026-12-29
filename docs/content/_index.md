@@ -22,3 +22,5 @@ across service layers while letting you register one or more MongoDB clients via
 6. [Logging Integration](/rays-data-mongo/docs/6-logging/)
 7. [Testing & Environments](/rays-data-mongo/docs/7-testing-environments/)
 8. [Advanced Querying](/rays-data-mongo/docs/8-advanced-querying/)
+9. [OpenTelemetry Integration](/rays-data-mongo/docs/9-opentelemetry/)
+10. [Repository Caching](/rays-data-mongo/docs/10-caching/)

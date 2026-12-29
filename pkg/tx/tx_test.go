@@ -46,6 +46,8 @@ func (m *mockCommitErrSession) CommitTransaction(context.Context) error {
 	return m.commitErr
 }
 
+func (m *mockCommitErrSession) EndSession(context.Context) {}
+
 type mockSeqCommitSession struct {
 	mongo.Session
 	errs        []error
@@ -646,5 +648,54 @@ var _ = Describe("Transaction and ClientBuilder", Ordered, func() {
 		Expect(nilClientMgr.Database()).To(BeNil())
 		Expect(nilClientMgr.Start()).To(HaveOccurred())
 		nilClientMgr.End()
+
+		// 12. MarkPartialCommitHook: no active session, dedupe, confirmed commit, rollback, commitPending, and nil lazy init
+		flag, marked := mgr.MarkPartialCommitHook("hook-none")
+		Expect(flag).To(BeNil())
+		Expect(marked).To(BeFalse())
+
+		Expect(mgr.Start()).NotTo(HaveOccurred())
+		flag1, marked1 := mgr.MarkPartialCommitHook("hook-a")
+		Expect(marked1).To(BeTrue())
+		Expect(flag1).NotTo(BeNil())
+		Expect(flag1.Load()).To(BeFalse())
+		flag2, marked2 := mgr.MarkPartialCommitHook("hook-a")
+		Expect(marked2).To(BeFalse())
+		Expect(flag2).To(BeIdenticalTo(flag1))
+		Expect(mgr.Commit()).NotTo(HaveOccurred())
+		Expect(flag1.Load()).To(BeTrue())
+		mgr.End()
+
+		Expect(mgr.Start()).NotTo(HaveOccurred())
+		rbFlag, rbMarked := mgr.MarkPartialCommitHook("hook-rb")
+		Expect(rbMarked).To(BeTrue())
+		Expect(mgr.Rollback()).NotTo(HaveOccurred())
+		Expect(rbFlag.Load()).To(BeFalse())
+		mgr.End()
+
+		// Struct-literal MongoSession without pre-initialized commitOutcome / partialCommitHooks
+		rawSess := &MongoSession{}
+		mgr.ExportPushSession(rawSess)
+		lazyFlag, lazyMarked := mgr.MarkPartialCommitHook("hook-lazy")
+		Expect(lazyMarked).To(BeTrue())
+		Expect(lazyFlag).NotTo(BeNil())
+		Expect(lazyFlag.Load()).To(BeFalse())
+		mgr.End()
+
+		// UnknownTransactionCommitResult (commitPending) sets commitOutcome to true
+		pendingMock := &mockCommitErrSession{
+			commitErr: mongo.CommandError{
+				Message: "commit result unknown",
+				Labels:  []string{"UnknownTransactionCommitResult"},
+			},
+		}
+		pendingSess := NewMongoSession(context.Background(), pendingMock)
+		mgr.ExportPushSession(pendingSess)
+		pendFlag, pendMarked := mgr.MarkPartialCommitHook("hook-pending")
+		Expect(pendMarked).To(BeTrue())
+		Expect(pendFlag.Load()).To(BeFalse())
+		Expect(mgr.Commit()).To(HaveOccurred())
+		Expect(pendFlag.Load()).To(BeTrue())
+		mgr.End()
 	})
 })

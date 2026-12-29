@@ -8,6 +8,10 @@ import (
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 
+	cachecore "github.com/BeamFoundry/rays-cache/pkg/core"
+	"github.com/BeamFoundry/rays-cache/pkg/repo"
+	. "github.com/BeamFoundry/rays-data-mongo/pkg/tx"
+	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 )
 
@@ -126,4 +130,109 @@ func ExportCaptureInlinePointers(v reflect.Value, path []int) []ExportPointerSna
 // ExportCaptureIDSnapshot exposes captureIDSnapshot for testing.
 func ExportCaptureIDSnapshot(origIDField reflect.Value) (origID, origVal reflect.Value) {
 	return captureIDSnapshot(origIDField)
+}
+
+// ExportPartialCommitInvalidationTimeout exposes partialCommitInvalidationTimeout for testing.
+const ExportPartialCommitInvalidationTimeout = partialCommitInvalidationTimeout
+
+// ExportResetCacheRegionRegistry clears the process-global cache region ownership map for test isolation.
+func ExportResetCacheRegionRegistry() {
+	cacheRegionDriversMu.Lock()
+	defer cacheRegionDriversMu.Unlock()
+	clear(cacheRegionDrivers)
+}
+
+// ExportMergeLoadContext exposes mergeLoadContext for testing.
+func ExportMergeLoadContext(loadCtx context.Context, ms *MongoSession) context.Context {
+	return mergeLoadContext(loadCtx, ms)
+}
+
+// ExportResolveDatabaseIdentity exposes resolveDatabaseIdentity for testing.
+func ExportResolveDatabaseIdentity(tx MongoTransactional) any {
+	return resolveDatabaseIdentity(tx)
+}
+
+// ExportRegisterCacheRegions exposes registerCacheRegions for testing.
+func ExportRegisterCacheRegions(cm cachecore.CacheManager, dbID any, meta *repo.RepoMetadata, cachedFields []string, repoName string) Error {
+	return registerCacheRegions(cm, dbID, meta, cachedFields, repoName)
+}
+
+// ExportCollectRepoCacheRegions exposes collectRepoCacheRegions for testing.
+func ExportCollectRepoCacheRegions(meta *repo.RepoMetadata, cachedFields []string) []string {
+	return collectRepoCacheRegions(meta, cachedFields)
+}
+
+// ExportIsFieldCacheEligible exposes isFieldCacheEligible for testing.
+func ExportIsFieldCacheEligible(ft reflect.Type, fm *repo.FieldCacheMetadata, isDelete bool) bool {
+	return isFieldCacheEligible(ft, fm, isDelete)
+}
+
+// ExportDefaultEntityCacheName exposes defaultEntityCacheName for testing.
+func ExportDefaultEntityCacheName[T any]() string {
+	return defaultEntityCacheName[T]()
+}
+
+// ExportFieldHasOmitEmpty exposes fieldHasOmitEmpty for testing.
+func ExportFieldHasOmitEmpty(t reflect.Type, path []int, useJSON bool) bool {
+	return fieldHasOmitEmpty(t, path, useJSON)
+}
+
+// ExportBuildIDExtractor exposes buildIDExtractor for testing.
+func ExportBuildIDExtractor[T any, ID comparable](useJSON bool) repo.IDExtractor[T, ID] {
+	return buildIDExtractor[T, ID](useJSON)
+}
+
+// ExportBuildStandaloneEvictFn exposes buildStandaloneEvictFn for testing.
+func ExportBuildStandaloneEvictFn(ft reflect.Type) (func([]reflect.Value) []reflect.Value, Error) {
+	return buildStandaloneEvictFn(ft)
+}
+
+// ExportWithTrailingErrorType exposes withTrailingErrorType for testing.
+func ExportWithTrailingErrorType(ft reflect.Type) reflect.Type {
+	return withTrailingErrorType(ft)
+}
+
+// ExportSetRepoCacheState wires cache state fields directly on a MongoRepository for white-box testing.
+func ExportSetRepoCacheState[T any, K comparable](
+	r *MongoRepository[T, K],
+	txMgr TransactionManager,
+	tx MongoTransactional,
+	logger Logging,
+	rc *repo.RepositoryCache[T, K],
+	idExt repo.IDExtractor[T, K],
+) {
+	r.txManager = txMgr
+	r.transactionManager = tx
+	r.logger = logger
+	r.repoCache = rc
+	r.idExtractor = idExt
+	if txMgr != nil {
+		r.txProvider = repo.NewCacheTransactionProvider(txMgr)
+	}
+}
+
+// ExportInvalidateEntityCacheIfNeeded exposes invalidateEntityCacheIfNeeded for testing.
+func ExportInvalidateEntityCacheIfNeeded[T any, K comparable](ctx context.Context, r *MongoRepository[T, K], objects ...*T) {
+	r.invalidateEntityCacheIfNeeded(ctx, objects...)
+}
+
+// ExportInvalidateAllAfterDelete exposes invalidateAllAfterDelete for testing.
+func ExportInvalidateAllAfterDelete[T any, K comparable](ctx context.Context, r *MongoRepository[T, K]) {
+	r.invalidateAllAfterDelete(ctx)
+}
+
+// ExportRegisterPartialCommitInvalidation exposes registerPartialCommitInvalidation for testing.
+func ExportRegisterPartialCommitInvalidation[T any, K comparable](ctx context.Context, r *MongoRepository[T, K], tx MongoTransactional) {
+	r.registerPartialCommitInvalidation(ctx, tx)
+}
+
+// ExportCurrentContext exposes currentContext for testing.
+func ExportCurrentContext[T any, K comparable](r *MongoRepository[T, K]) context.Context {
+	return r.currentContext()
+}
+
+// ExportResolveCacheManager exposes resolveCacheManager for testing.
+func ExportResolveCacheManager[T any, K comparable](r *MongoRepository[T, K], managers map[string]cachecore.CacheManager) cachecore.CacheManager {
+	r.cacheManagers = managers
+	return r.resolveCacheManager()
 }

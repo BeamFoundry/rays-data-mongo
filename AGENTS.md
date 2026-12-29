@@ -12,9 +12,10 @@ Guidance for AI coding agents and developers working on **BeamFoundry Rays Data 
 - **Immutable `*MongoQuery` & composable `MongoQueryFunc` helpers** (`pkg/core`, `pkg/util`) for pagination, limits/skips, sorting, projections, BSON filters, index hints, collation, `Distinct`, and `Aggregate` pipelines.
 - **Centralized `slog` logging** via `MongoLogSink` (`pkg/util`), with a default `options.LogSink` Beam auto-registered by `internal/autoconfig` and command payload logging disabled by default.
 - **Optional OpenTelemetry auto-configuration** in the separate `pkg/contrib/otel` Go module.
+- **Repository-level caching** via `github.com/BeamFoundry/rays-cache` (`v0.1.0-rc.1`, `pkg/repo`): opt-in `Cacheable` entity/query caching, `ExistsById` cache fast path, derived `deleteBy...` auto-invalidation, standalone `@:"CacheEvict"` triggers, and Rays `TransactionManager` `AfterCommit` / partial-commit coordination.
 
 - **Go version:** `1.27.2` (root module), `1.27` (`pkg/contrib/otel`)
-- **Core dependencies:** `github.com/BeamFoundry/rays` (`v0.5.0-rc3`), `go.mongodb.org/mongo-driver` (`v1.17.10`), `github.com/timandy/routine`, plus `github.com/testcontainers/testcontainers-go` and `testcontainers-go/modules/mongodb` for integration tests.
+- **Core dependencies:** `github.com/BeamFoundry/rays` (`v0.6.0-rc.5`), `github.com/BeamFoundry/rays-cache` (`v0.1.0-rc.1`), `go.mongodb.org/mongo-driver` (`v1.17.10`), `github.com/timandy/routine`, plus `github.com/testcontainers/testcontainers-go` and `testcontainers-go/modules/mongodb` for integration tests.
 
 ## Repository Layout
 
@@ -27,11 +28,13 @@ This is a **multi-module Go repository** (plus a Hugo documentation site):
 │   ├── autoconfig.go                # MongoAutoConfig: registers default options.LogSink and Prototype MongoTransactional (ConditionalOnMissingBeam)
 │   └── autoconfig_test.go           # Ginkgo specs for autoconfig and custom Beam override behavior
 ├── pkg/core/
-│   ├── repository.go                # MongoRepository[T, K], MongoRepositoryInterface, CollectionNamer, resolver/context helpers, CRUD, Save/SaveAll, EnsureIndexes
+│   ├── repository.go                # MongoRepository[T, K], MongoRepositoryInterface, CollectionNamer, resolver/context helpers, CRUD, caching hooks, Save/SaveAll, EnsureIndexes
+│   ├── cache.go                     # BSON _id extractor, cross-DB region collision registry, standalone @:"CacheEvict" and load-context helpers
 │   ├── query.go                     # Immutable *MongoQuery executor (Find, First, Count, Exists, Delete, Distinct, Aggregate), MongoQueryFunc, filter copy & operators
 │   ├── query_builder.go             # Method-name parser, BSON/JSON struct-tag discovery, validation, DNF filter compilation, reflect.MakeFunc binding
 │   ├── export_test.go               # Exposes unexported helpers to external core_test specs
 │   ├── core_suite_test.go           # Ginkgo + Testcontainers (MongoDB rs0 replica set) repository/CRUD/query/transaction/multi-DB tests
+│   ├── cache_test.go                # Ginkgo repository caching, eviction, tx-awareness, partial-commit, and helper unit tests
 │   └── coverage_test.go             # Unit and edge-case tests in core_test for 100% statement coverage
 ├── pkg/tx/
 │   ├── client_builder.go            # MongoClientBuilder: fluent *mongo.Client / *mongo.Database builder with ping verification and safe defaults
@@ -75,7 +78,13 @@ This is a **multi-module Go repository** (plus a Hugo documentation site):
 
 ### 3. Repository & Auto-Generated Queries (`pkg/core`)
 
-- **`MongoRepository[T, K]`** embeds Rays `Repository`, injects `TransactionManager`, `MongoTransactional`, and `Logging`, and implements `MongoRepositoryInterface[T, K]` (`Collection`, `Query`, `FindById`, `FindAll`, `Count`, `ExistsById`, `Delete`, `DeleteById`, `Save`, `SaveAll`, `EnsureIndexes`) plus `EntityType() reflect.Type`.
+- **`MongoRepository[T, K]`** embeds Rays `Repository`, injects `TransactionManager`, `MongoTransactional`, `Logging`, and optional `map[string]cachecore.CacheManager` (pure-pointer `map` preserves optimal `govet` `fieldalignment` on embedding repositories), implements `MongoRepositoryInterface[T, K]`, and exposes `EntityType() reflect.Type` and `Cache() *repo.RepositoryCache[T, K]`.
+- **Repository-level caching (`pkg/core/cache.go`, `pkg/core/repository.go`):**
+  - Opt-in by embedding `cachecore.Cacheable` in a repository struct; uncached repositories incur zero overhead (`Cache() == nil`).
+  - `PostConstruct` fails fast on malformed tags, read-caching tags on `deleteBy...`, invalid standalone `@:"CacheEvict"` signatures (including non-nilable struct errors), cache/wrapper setup errors, cross-database region collisions keyed by `(*mongo.Client, databaseName)`, or combining `Cacheable` with `MongoTransactionalResolver`. Missing `CacheManager` logs a warning and runs uncached (with safe no-op standalone evict triggers).
+  - `FindById` uses `EntityCache().GetOrLoad` with merged provider/loader context (retaining any active `mongo.Session`), never negative-caches DB/session errors (`dbLoadError`), and falls back to MongoDB on cache backend errors. `ExistsById` uses `RepositoryCache.ExistsById`; `FindAll`/`Count` remain uncached.
+  - `buildIDExtractor` matches MongoDB BSON `_id` rules (treating `NilObjectID`, nil pointers, and `omitempty` zero values as unextractable, while extracting explicit non-`omitempty` zero values).
+  - Derived `deleteBy...` queries are never read-cached: untagged fields auto-invalidate (`InvalidateAll`), `@:"CacheSkip"` skips invalidation, and `@:"CacheEvict{...}"` runs targeted eviction. Partial and ambiguous (`UnknownTransactionCommitResult` / `commitPending`) multi-client commits track per-session commit outcomes via `MongoTransactionalManager.MarkPartialCommitHook` and invalidate affected caches in `AfterRollback`.
 - **Collection resolution:** Uses `CollectionNamer` (`CollectionName() string`, value or pointer receiver) if implemented on `T` and non-empty; otherwise pluralizes `CaseUtils(entity.Name()).SnakeCase()` (fallback `"documents"` for anonymous structs).
 - **`Save` / `SaveAll` `_id` semantics (`pkg/core/repository.go`):**
   - Inspects the collection's internal BSON registry and `options.BSONOptions` (including `UseJSONStructTags`) to marshal documents consistently with driver configuration.
