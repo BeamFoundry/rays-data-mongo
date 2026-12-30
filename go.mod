@@ -5,7 +5,7 @@ go 1.27.2
 require (
 	github.com/BeamFoundry/rays v0.5.0-rc3
 	github.com/onsi/ginkgo/v2 v2.40.3
-	github.com/onsi/gomega v1.47.2
+	github.com/onsi/gomega v1.47.5
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/mongodb v0.45.0
 	github.com/timandy/routine v1.1.6
