@@ -500,16 +500,33 @@ func (this *mongoCompiledQuery[T, ID]) Query(
 	txAndDBProvider func() (MongoTransactional, *mongo.Database),
 	collectionName string,
 ) func(in []reflect.Value) []reflect.Value {
+	hasError := this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]()
+	return this.queryFunc(txAndDBProvider, collectionName, hasError, hasError)
+}
+
+func (this *mongoCompiledQuery[T, ID]) QueryReportingError(
+	txAndDBProvider func() (MongoTransactional, *mongo.Database),
+	collectionName string,
+) func(in []reflect.Value) []reflect.Value {
+	hasError := this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]()
+	return this.queryFunc(txAndDBProvider, collectionName, hasError, true)
+}
+
+//nolint:revive // flag-parameter: hasError controls public Error/not-found semantics while appendErr adds a synthetic Error for cache wrappers
+func (this *mongoCompiledQuery[T, ID]) queryFunc(
+	txAndDBProvider func() (MongoTransactional, *mongo.Database),
+	collectionName string,
+	hasError, appendErr bool,
+) func(in []reflect.Value) []reflect.Value {
 	output := this.function.Type.Out(0)
 	multi := output.Kind() == reflect.Slice
 	optional := output == reflect.TypeFor[Optional[*T]]()
 	stream := output == reflect.TypeFor[Stream[T]]()
 	errorOnly := this.kind == queryKindDelete && output == reflect.TypeFor[Error]()
 
-	hasError := this.function.Type.NumOut() > 1 && this.function.Type.Out(1) == reflect.TypeFor[Error]()
 	formatResult := func(val reflect.Value, err Error) []reflect.Value {
 		ret := []reflect.Value{val}
-		if hasError {
+		if appendErr {
 			if err != nil {
 				ret = append(ret, reflect.ValueOf(err))
 			} else {
@@ -569,10 +586,15 @@ func (this *mongoCompiledQuery[T, ID]) Query(
 			return formatResult(reflect.ValueOf(deleted), err)
 		default:
 			val, err := this.executeFind(q, multi, stream, optional)
-			if err != nil && (hasError || !errors.Is(err, mongo.ErrNoDocuments)) {
-				recordErr(q.ctx, err)
+			reportErr := err
+			if err != nil {
+				if !hasError && errors.Is(err, mongo.ErrNoDocuments) {
+					reportErr = nil
+				} else {
+					recordErr(q.ctx, err)
+				}
 			}
-			return formatResult(val, err)
+			return formatResult(val, reportErr)
 		}
 	}
 }

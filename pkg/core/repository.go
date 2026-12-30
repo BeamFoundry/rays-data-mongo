@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 
+	cachecore "github.com/BeamFoundry/rays-cache/pkg/core"
+	"github.com/BeamFoundry/rays-cache/pkg/repo"
 	. "github.com/BeamFoundry/rays-data-mongo/pkg/tx"
 	. "github.com/BeamFoundry/rays/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
@@ -110,7 +113,45 @@ type MongoRepository[T any, K comparable] struct {
 	logger             Logging            `@:"Inject"`
 	resolver           MongoTransactionalResolver
 	txCache            routine.ThreadLocal[*txContextEntry]
+	cacheManagers      map[string]cachecore.CacheManager `@:"Inject"`
+	repoCache          *repo.RepositoryCache[T, K]
+	idExtractor        repo.IDExtractor[T, K]
+	txProvider         *repo.CacheTransactionProvider
 	collectionName     string
+}
+
+// Cache returns the repository's [repo.RepositoryCache] when caching is enabled, or nil otherwise.
+func (this *MongoRepository[T, K]) Cache() *repo.RepositoryCache[T, K] {
+	return this.repoCache
+}
+
+func (this *MongoRepository[T, K]) resolveCacheManager() cachecore.CacheManager {
+	for _, k := range slices.Sorted(maps.Keys(this.cacheManagers)) {
+		if cm := this.cacheManagers[k]; cm != nil {
+			return cm
+		}
+	}
+	return nil
+}
+
+func (this *MongoRepository[T, K]) currentContext() context.Context {
+	if this.txManager != nil {
+		if ctx := this.txManager.GetContext(); ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
+}
+
+func (this *MongoRepository[T, K]) collectionFor(tx MongoTransactional) *mongo.Collection {
+	if tx == nil {
+		return nil
+	}
+	db := tx.Database()
+	if db == nil {
+		return nil
+	}
+	return db.Collection(this.resolveCollectionName())
 }
 
 // EntityType returns the [reflect.Type] of the entity T managed by this repository.
@@ -250,28 +291,135 @@ func (this *MongoRepository[T, K]) Query(queries ...MongoQueryFunc) *MongoQuery 
 	return q
 }
 
-// FindById finds a document by its _id field and returns an [Optional] pointer.
-func (this *MongoRepository[T, K]) FindById(id K) Optional[*T] {
-	coll := this.Collection()
-	if coll == nil {
-		return OptionalEmpty[*T]()
-	}
-	ctx, err := this.validateActiveSession()
-	if err != nil {
-		//nolint:errcheck // FindById returns Optional[*T] while recording session error on transaction manager
-		_ = this.recordError(err)
-		return OptionalEmpty[*T]()
-	}
+func (this *MongoRepository[T, K]) findByIdDB(ctx context.Context, tx MongoTransactional, coll *mongo.Collection, id K) (Optional[*T], Error) {
 	var t T
 	res := coll.FindOne(ctx, bson.M{bsonIDField: id})
 	if decodeErr := res.Decode(&t); decodeErr != nil {
 		if !errors.Is(decodeErr, mongo.ErrNoDocuments) {
-			//nolint:errcheck // FindById returns Optional[*T] while recording decode error on transaction manager
-			_ = this.recordError(NewWrappedError("MongoError", decodeErr))
+			e := NewWrappedError("MongoError", decodeErr)
+			if tx != nil {
+				tx.SetError(e)
+			}
+			return OptionalEmpty[*T](), e
 		}
+		return OptionalEmpty[*T](), nil
+	}
+	return OptionalOf(&t), nil
+}
+
+func (this *MongoRepository[T, K]) findByIdDirect(tx MongoTransactional, coll *mongo.Collection, id K) Optional[*T] {
+	ms := tx.Get()
+	if err := ms.Validate(); err != nil {
+		tx.SetError(err)
 		return OptionalEmpty[*T]()
 	}
-	return OptionalOf(&t)
+	val, err := this.findByIdDB(ms.Context(), tx, coll, id)
+	if err != nil {
+		return OptionalEmpty[*T]()
+	}
+	return val
+}
+
+// FindById finds a document by its _id field and returns an [Optional] pointer.
+func (this *MongoRepository[T, K]) FindById(id K) Optional[*T] {
+	tx := this.tx()
+	coll := this.collectionFor(tx)
+	if coll == nil {
+		return OptionalEmpty[*T]()
+	}
+	if this.repoCache == nil || this.txProvider.ShouldBypassRead(this.repoCache.Metadata().TxAware) {
+		return this.findByIdDirect(tx, coll, id)
+	}
+	ms := tx.Get()
+	if sessErr := ms.Validate(); sessErr != nil {
+		tx.SetError(sessErr)
+		return OptionalEmpty[*T]()
+	}
+	val, err := this.repoCache.EntityCache().GetOrLoad(this.currentContext(), id, func(loadCtx context.Context) (Optional[*T], Error) {
+		execCtx := mergeLoadContext(loadCtx, ms)
+		res, dbErr := this.findByIdDB(execCtx, tx, coll, id)
+		if dbErr != nil {
+			return OptionalEmpty[*T](), &dbLoadError{baseError: dbErr}
+		}
+		return res, nil
+	})
+	if err != nil {
+		if _, ok := errors.AsType[*dbLoadError](err); ok {
+			return OptionalEmpty[*T]()
+		}
+		return this.findByIdDirect(tx, coll, id)
+	}
+	return val
+}
+
+func (this *MongoRepository[T, K]) hasUnextractableID(objects ...*T) bool {
+	for _, obj := range objects {
+		if obj == nil {
+			continue
+		}
+		if this.idExtractor == nil {
+			return true
+		}
+		if _, ok := this.idExtractor(obj); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (this *MongoRepository[T, K]) invalidateEntityCacheIfNeeded(ctx context.Context, objects ...*T) {
+	meta := this.repoCache.Metadata()
+	if meta.SaveMode == cachecore.SaveModes.INVALIDATE ||
+		(meta.SaveMode == cachecore.SaveModes.AUTO && this.txProvider.ShouldBypassRead(meta.TxAware)) {
+		return
+	}
+	if !this.hasUnextractableID(objects...) {
+		return
+	}
+	if cacheErr := this.txProvider.DeferOrRun(ctx, meta.TxAware, func(c context.Context) Error {
+		return this.repoCache.EntityCache().Clear(c)
+	}); cacheErr != nil {
+		this.logger.WarnContext(ctx, "Fallback entity cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+	}
+}
+
+func (this *MongoRepository[T, K]) invalidateAllAfterDelete(ctx context.Context) {
+	meta := this.repoCache.Metadata()
+	if cacheErr := this.txProvider.DeferOrRun(ctx, meta.TxAware, func(c context.Context) Error {
+		return this.repoCache.InvalidateAll(c)
+	}); cacheErr != nil {
+		this.logger.WarnContext(ctx, "Delete query cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+	}
+	//nolint:contextcheck // Resolves active goroutine transactional manager for partial-commit hook
+	this.registerPartialCommitInvalidation(ctx, this.tx())
+}
+
+func (this *MongoRepository[T, K]) registerPartialCommitInvalidation(ctx context.Context, tx MongoTransactional) {
+	if !this.txProvider.ShouldBypassRead(this.repoCache.Metadata().TxAware) {
+		return
+	}
+	tracker, ok := tx.(txCommitTracker)
+	if !ok {
+		return
+	}
+	committed, newlyMarked := tracker.MarkPartialCommitHook(this)
+	if !newlyMarked {
+		return
+	}
+	detachedCtx := context.WithoutCancel(ctx)
+	if err := this.txManager.AfterRollback(func() Error {
+		if !committed.Load() {
+			return nil
+		}
+		postCtx, cancel := context.WithTimeout(detachedCtx, partialCommitInvalidationTimeout)
+		defer cancel()
+		if invErr := this.repoCache.InvalidateAll(postCtx); invErr != nil {
+			this.logger.WarnContext(postCtx, "Partial-commit cache invalidation failed", "repo", this.repoCache.Metadata().Name, "error", invErr.Error())
+		}
+		return nil
+	}); err != nil {
+		this.logger.WarnContext(ctx, "Failed to register partial-commit cache invalidation hook", "repo", this.repoCache.Metadata().Name, "error", err.Error())
+	}
 }
 
 // FindAll returns all documents in the entity collection.
@@ -289,8 +437,7 @@ func (this *MongoRepository[T, K]) Count() (int64, Error) {
 	return count, this.recordError(err)
 }
 
-// ExistsById returns true if a document with the given _id exists in the collection.
-func (this *MongoRepository[T, K]) ExistsById(id K) (bool, Error) {
+func (this *MongoRepository[T, K]) existsByIdDB(id K) (bool, Error) {
 	coll := this.Collection()
 	if coll == nil {
 		return false, this.recordError(NewError("MongoConfigurationError", "Database is not configured for repository"))
@@ -310,9 +457,17 @@ func (this *MongoRepository[T, K]) ExistsById(id K) (bool, Error) {
 	return count > 0, nil
 }
 
-// Delete removes the given entity document by its _id field.
-// If no _id-mapped field exists, entity-based deletion is rejected and callers must use DeleteById with the actual key.
-func (this *MongoRepository[T, K]) Delete(object *T) Error {
+// ExistsById returns true if a document with the given _id exists in the collection.
+func (this *MongoRepository[T, K]) ExistsById(id K) (bool, Error) {
+	if this.repoCache != nil {
+		return this.repoCache.ExistsById(id, func() (bool, Error) {
+			return this.existsByIdDB(id)
+		})
+	}
+	return this.existsByIdDB(id)
+}
+
+func (this *MongoRepository[T, K]) deleteDB(object *T) Error {
 	if object == nil {
 		return this.recordError(NewError("IllegalArgumentError", "Cannot delete nil entity"))
 	}
@@ -337,8 +492,20 @@ func (this *MongoRepository[T, K]) Delete(object *T) Error {
 	return nil
 }
 
-// DeleteById removes a document by its _id value.
-func (this *MongoRepository[T, K]) DeleteById(id K) Error {
+// Delete removes the given entity document by its _id field.
+// If no _id-mapped field exists, entity-based deletion is rejected and callers must use DeleteById with the actual key.
+func (this *MongoRepository[T, K]) Delete(object *T) Error {
+	if this.repoCache != nil {
+		if err := this.repoCache.Delete(object, this.deleteDB); err != nil {
+			return err
+		}
+		this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+		return nil
+	}
+	return this.deleteDB(object)
+}
+
+func (this *MongoRepository[T, K]) deleteByIdDB(id K) Error {
 	ctx, err := this.validateActiveSession()
 	if err != nil {
 		return this.recordError(err)
@@ -353,12 +520,19 @@ func (this *MongoRepository[T, K]) DeleteById(id K) Error {
 	return nil
 }
 
-// Save inserts a new document or upserts an existing one by its _id field.
-// ID generation depends on the _id field's Go type: zero [primitive.ObjectID] and
-// *[primitive.ObjectID] fields receive a generated ObjectID; other field types with
-// omitted serialized _id values return IllegalArgumentError without writing, while
-// explicit zero values are upserted as-is.
-func (this *MongoRepository[T, K]) Save(object *T) (*T, Error) {
+// DeleteById removes a document by its _id value.
+func (this *MongoRepository[T, K]) DeleteById(id K) Error {
+	if this.repoCache != nil {
+		if err := this.repoCache.DeleteById(id, this.deleteByIdDB); err != nil {
+			return err
+		}
+		this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+		return nil
+	}
+	return this.deleteByIdDB(id)
+}
+
+func (this *MongoRepository[T, K]) saveDB(object *T) (*T, Error) {
 	if object == nil {
 		return nil, this.recordError(NewError("IllegalArgumentError", "Cannot save nil entity"))
 	}
@@ -442,8 +616,26 @@ func (this *MongoRepository[T, K]) Save(object *T) (*T, Error) {
 	return object, nil
 }
 
-// SaveAll inserts or upserts a slice of documents using a single MongoDB bulk write.
-func (this *MongoRepository[T, K]) SaveAll(objects []*T) ([]*T, Error) {
+// Save inserts a new document or upserts an existing one by its _id field.
+// ID generation depends on the _id field's Go type: zero [primitive.ObjectID] and
+// *[primitive.ObjectID] fields receive a generated ObjectID; other field types with
+// omitted serialized _id values return IllegalArgumentError without writing, while
+// explicit zero values are upserted as-is.
+func (this *MongoRepository[T, K]) Save(object *T) (*T, Error) {
+	if this.repoCache != nil {
+		saved, err := this.repoCache.Save(object, this.saveDB)
+		if err != nil {
+			return nil, err
+		}
+		ctx := this.currentContext()
+		this.invalidateEntityCacheIfNeeded(ctx, saved)
+		this.registerPartialCommitInvalidation(ctx, this.tx())
+		return saved, nil
+	}
+	return this.saveDB(object)
+}
+
+func (this *MongoRepository[T, K]) saveAllDB(objects []*T, bulkExecuted *bool) ([]*T, Error) {
 	if len(objects) == 0 {
 		return objects, nil
 	}
@@ -535,10 +727,43 @@ func (this *MongoRepository[T, K]) SaveAll(objects []*T) ([]*T, Error) {
 		}
 	}
 
+	if bulkExecuted != nil {
+		*bulkExecuted = true
+	}
 	if _, driverErr := coll.BulkWrite(ctx, models); driverErr != nil {
 		return nil, this.recordError(NewWrappedError("MongoError", driverErr))
 	}
 	return objects, nil
+}
+
+// SaveAll inserts or upserts a slice of documents using a single MongoDB bulk write.
+func (this *MongoRepository[T, K]) SaveAll(objects []*T) ([]*T, Error) {
+	if this.repoCache != nil {
+		var bulkExecuted bool
+		saved, err := this.repoCache.SaveAll(objects, func(items []*T) ([]*T, Error) {
+			return this.saveAllDB(items, &bulkExecuted)
+		})
+		ctx := this.currentContext()
+		if err != nil {
+			if bulkExecuted {
+				meta := this.repoCache.Metadata()
+				detachedCtx := context.WithoutCancel(ctx)
+				if cacheErr := this.txProvider.DeferOrRun(detachedCtx, meta.TxAware, func(c context.Context) Error {
+					invCtx, cancel := context.WithTimeout(c, partialCommitInvalidationTimeout)
+					defer cancel()
+					return this.repoCache.InvalidateAll(invCtx)
+				}); cacheErr != nil {
+					this.logger.WarnContext(detachedCtx, "Partial bulk write cache invalidation failed", "repo", meta.Name, "error", cacheErr.Error())
+				}
+				this.registerPartialCommitInvalidation(detachedCtx, this.tx())
+			}
+			return nil, err
+		}
+		this.invalidateEntityCacheIfNeeded(ctx, saved...)
+		this.registerPartialCommitInvalidation(ctx, this.tx())
+		return saved, nil
+	}
+	return this.saveAllDB(objects, nil)
 }
 
 // EnsureIndexes creates the provided MongoDB indexes on the repository's collection.
@@ -567,32 +792,180 @@ func (this *MongoRepository[T, K]) EnsureIndexes(ctx context.Context, models ...
 }
 
 // PostConstruct implements [InnerBeamPostConstruct] to parse and wire derived query function fields
-// declared on the embedding repository struct.
+// declared on the embedding repository struct, and initializes repository caching when [Cacheable] is embedded.
 func (this *MongoRepository[T, K]) PostConstruct(parent any) Error {
 	this.txCache = routine.NewThreadLocal[*txContextEntry]()
 	this.collectionName = this.resolveCollectionName()
-	reflectType := reflect.TypeOf(parent)
-	queryBuilder := mongoQueryBuilder[T, K]{}.New(this.logger, this.Collection())
 	if resolver, ok := parent.(MongoTransactionalResolver); ok {
 		this.resolver = resolver
 	}
+	reflectType := reflect.TypeOf(parent)
+	queryBuilder := mongoQueryBuilder[T, K]{}.New(this.logger, this.Collection())
+
+	cacheMeta, cacheErr := repo.ParseRepoMetadata(reflectType, defaultEntityCacheName[T]())
+	if cacheErr != nil {
+		return cacheErr
+	}
+	if cacheMeta.Enabled && this.resolver != nil {
+		return NewError(
+			"IllegalStateError",
+			"Cacheable cannot be combined with MongoTransactionalResolver",
+			"repository", reflectType.String(),
+		)
+	}
+
+	type pendingField struct {
+		function  *reflect.StructField
+		compiled  *mongoCompiledQuery[T, K]
+		queryFn   func([]reflect.Value) []reflect.Value
+		fieldMeta repo.FieldCacheMetadata
+		isEvict   bool
+		isDelete  bool
+		eligible  bool
+	}
+
+	var pending []pendingField
+	var cachedFields []string
 	for field := range reflectType.Elem().Fields() {
 		if field.Type.Kind() != reflect.Func {
 			continue
 		}
 		function := &field
 
+		fieldMeta := cacheMeta.Fields[function.Name]
+		isEvict := cacheMeta.Enabled && isEvictMode(fieldMeta.Mode)
+
+		var queryFn func([]reflect.Value) []reflect.Value
+		var isDelete bool
 		compiled, err := queryBuilder.Build(function)
 		if err != nil {
-			err.LogError()
-			continue
+			if !isEvict {
+				err.LogError()
+				continue
+			}
+			standaloneFn, sigErr := buildStandaloneEvictFn(function.Type)
+			if sigErr != nil {
+				return sigErr
+			}
+			queryFn = standaloneFn
+		} else {
+			isDelete = compiled.kind == queryKindDelete
+			if cacheMeta.Enabled && isDelete && fieldMeta.Mode == repo.FieldCacheEnabled {
+				return NewError(
+					"IllegalArgumentError",
+					"Delete queries cannot be cached; use CacheEvict or CacheSkip",
+					"field", function.Name,
+				)
+			}
+			queryFn = compiled.Query(this.txAndDB, this.collectionName)
 		}
-		f := reflect.ValueOf(parent).Elem().FieldByName(function.Name)
-		if !function.IsExported() {
+
+		eligible := cacheMeta.Enabled && isFieldCacheEligible(function.Type, &fieldMeta, isDelete)
+		if eligible {
+			cachedFields = append(cachedFields, function.Name)
+		}
+		pending = append(pending, pendingField{
+			function:  function,
+			compiled:  compiled,
+			queryFn:   queryFn,
+			fieldMeta: fieldMeta,
+			isEvict:   isEvict,
+			isDelete:  isDelete,
+			eligible:  eligible,
+		})
+	}
+
+	if cacheMeta.Enabled {
+		if cm := this.resolveCacheManager(); cm != nil {
+			if regErr := registerCacheRegions(cm, resolveDatabaseIdentity(this.transactionManager), &cacheMeta, cachedFields, reflectType.String()); regErr != nil {
+				return regErr
+			}
+			this.idExtractor = buildIDExtractor[T, K](this.Collection())
+			rc, err := repo.NewRepositoryCache[T, K](reflectType, cm, this.txManager, this.idExtractor)
+			if err != nil {
+				return err
+			}
+			this.repoCache = rc
+			this.txProvider = repo.NewCacheTransactionProvider(this.txManager)
+		} else {
+			this.logger.Warn("Repository embeds Cacheable but no CacheManager beam is registered; running uncached", "repository", reflectType.String())
+		}
+	}
+
+	for i := range pending {
+		pf := &pending[i]
+		queryFn := pf.queryFn
+		switch {
+		case this.repoCache != nil && pf.isDelete:
+			switch {
+			case pf.fieldMeta.Mode == repo.FieldCacheSkip:
+				// Execute delete query directly without cache invalidation.
+			case pf.isEvict:
+				if pf.function.Type.NumOut() == 1 && pf.function.Type.Out(0) != langErrorType {
+					syntheticField := *pf.function
+					syntheticField.Type = withTrailingErrorType(pf.function.Type)
+					wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, pf.compiled.QueryReportingError(this.txAndDB, this.collectionName))
+					if wrapErr != nil {
+						return wrapErr
+					}
+					queryFn = func(in []reflect.Value) []reflect.Value {
+						outs := wrapped(in)
+						if outs[len(outs)-1].IsNil() {
+							this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+						}
+						return outs[:1]
+					}
+				} else {
+					wrapped, wrapErr := this.repoCache.WrapQueryFunc(pf.function, queryFn)
+					if wrapErr != nil {
+						return wrapErr
+					}
+					queryFn = func(in []reflect.Value) []reflect.Value {
+						outs := wrapped(in)
+						if outs[len(outs)-1].IsNil() {
+							this.registerPartialCommitInvalidation(this.currentContext(), this.tx())
+						}
+						return outs
+					}
+				}
+			default:
+				baseFn := pf.compiled.QueryReportingError(this.txAndDB, this.collectionName)
+				numOut := pf.function.Type.NumOut()
+				queryFn = func(in []reflect.Value) []reflect.Value {
+					outs := baseFn(in)
+					if outs[len(outs)-1].IsNil() {
+						this.invalidateAllAfterDelete(this.currentContext())
+					}
+					return outs[:numOut]
+				}
+			}
+		case this.repoCache != nil && pf.eligible:
+			if pf.compiled != nil && pf.function.Type.NumOut() == 1 {
+				syntheticField := *pf.function
+				syntheticField.Type = withTrailingErrorType(pf.function.Type)
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(&syntheticField, pf.compiled.QueryReportingError(this.txAndDB, this.collectionName))
+				if wrapErr != nil {
+					return wrapErr
+				}
+				queryFn = func(in []reflect.Value) []reflect.Value {
+					return wrapped(in)[:1]
+				}
+			} else {
+				wrapped, wrapErr := this.repoCache.WrapQueryFunc(pf.function, queryFn)
+				if wrapErr != nil {
+					return wrapErr
+				}
+				queryFn = wrapped
+			}
+		default:
+			// Use unbound/direct queryFn without cache wrapping.
+		}
+
+		f := reflect.ValueOf(parent).Elem().FieldByName(pf.function.Name)
+		if !pf.function.IsExported() {
 			f = UnprotectValue(f)
 		}
-		query := compiled.Query(this.txAndDB, this.collectionName)
-		f.Set(reflect.MakeFunc(function.Type, query))
+		f.Set(reflect.MakeFunc(pf.function.Type, queryFn))
 	}
 	return nil
 }

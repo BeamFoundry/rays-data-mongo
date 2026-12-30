@@ -25,6 +25,7 @@ using the official [MongoDB Go Driver](https://www.mongodb.com/docs/drivers/go/c
    and support variadic `...MongoQueryFunc` helpers (`Paginate`, `WithLimit`, `WithSkip`, `OrderByAsc`, `OrderByDesc`,
    `WithSelect`, `WithOmit`, `WithWhere`, `Combine`, etc.).
 5. **Centralized `slog` Observability (`pkg/util`):** Bridges driver command and error logs into Rays `Logging` via `MongoLogSink` (with a default `options.LogSink` Beam registered by `internal/autoconfig`).
+6. **Repository-Level Caching (`pkg/core`):** Opt-in entity and query caching via `github.com/BeamFoundry/rays-cache` (`pkg/repo`) with transaction-aware `AfterCommit` coordination, partial/ambiguous-commit invalidation, `ExistsById` fast path, derived `deleteBy...` invalidation, and standalone `@:"CacheEvict"` triggers (see [Repository Caching](docs/content/docs/10-caching.md)).
 
 ## Quickstart
 

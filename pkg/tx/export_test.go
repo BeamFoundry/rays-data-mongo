@@ -20,3 +20,8 @@ func ExportIsServerSelectionError(err error) bool {
 func (this *MongoClientBuilder) ExportResolvedConnectTimeout(opts *options.ClientOptions) time.Duration {
 	return this.resolvedConnectTimeout(opts)
 }
+
+// ExportPushSession pushes a custom [MongoSession] onto this manager's active session stack for testing.
+func (this *MongoTransactionalManager) ExportPushSession(sess *MongoSession) {
+	this.pushSession(sess)
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/timandy/routine"
@@ -19,16 +20,18 @@ import (
 // It implements [context.Context] so it can be passed directly to MongoDB driver calls.
 type MongoSession struct {
 	//nolint:containedctx // Wraps mongo.SessionContext for transaction propagation
-	ctx           context.Context
-	session       mongo.Session
-	err           Error
-	coordinator   TransactionManager
-	owner         *MongoTransactionalManager
-	committed     bool
-	aborted       bool
-	ended         bool
-	commitPending bool
-	transactional bool
+	ctx                context.Context
+	session            mongo.Session
+	err                Error
+	coordinator        TransactionManager
+	owner              *MongoTransactionalManager
+	commitOutcome      *atomic.Bool
+	partialCommitHooks map[any]struct{}
+	committed          bool
+	aborted            bool
+	ended              bool
+	commitPending      bool
+	transactional      bool
 }
 
 var _ context.Context = &MongoSession{}
@@ -44,9 +47,11 @@ func NewMongoSession(ctx context.Context, session mongo.Session) *MongoSession {
 		baseCtx = mongo.NewSessionContext(baseCtx, session)
 	}
 	return &MongoSession{
-		ctx:           baseCtx,
-		session:       session,
-		transactional: session != nil,
+		ctx:                baseCtx,
+		session:            session,
+		commitOutcome:      &atomic.Bool{},
+		partialCommitHooks: make(map[any]struct{}),
+		transactional:      session != nil,
 	}
 }
 
@@ -164,6 +169,9 @@ func (this *MongoSession) Commit() Error {
 		return NewError("TransactionError", "Transaction already finalized")
 	}
 	err := this.session.CommitTransaction(this.ctx)
+	if isUnknownTransactionCommitResult(err) && this.commitOutcome != nil {
+		this.commitOutcome.Store(true)
+	}
 	if err != nil && isUnknownTransactionCommitResult(err) && this.ctx.Err() != nil {
 		retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -179,6 +187,9 @@ func (this *MongoSession) Commit() Error {
 		wrapped := NewWrappedError("TransactionError", err)
 		if isUnknownTransactionCommitResult(err) {
 			this.commitPending = true
+			if this.commitOutcome != nil {
+				this.commitOutcome.Store(true)
+			}
 			return wrapped
 		}
 		this.commitPending = false
@@ -187,6 +198,9 @@ func (this *MongoSession) Commit() Error {
 	}
 	this.commitPending = false
 	this.committed = true
+	if this.commitOutcome != nil {
+		this.commitOutcome.Store(true)
+	}
 	return nil
 }
 
@@ -463,6 +477,27 @@ func (this *MongoTransactionalManager) Get() *MongoSession {
 	ms := NewMongoSession(this.activeContext(), nil)
 	ms.owner = this
 	return ms
+}
+
+// MarkPartialCommitHook records key once on the current goroutine's active session for this
+// client and returns its commit-outcome flag (set when Commit succeeds or enters commitPending
+// on UnknownTransactionCommitResult) along with whether key was newly registered.
+func (this *MongoTransactionalManager) MarkPartialCommitHook(key any) (*atomic.Bool, bool) {
+	sess := this.currentSession()
+	if sess == nil {
+		return nil, false
+	}
+	if sess.commitOutcome == nil {
+		sess.commitOutcome = &atomic.Bool{}
+	}
+	if sess.partialCommitHooks == nil {
+		sess.partialCommitHooks = make(map[any]struct{})
+	}
+	if _, exists := sess.partialCommitHooks[key]; exists {
+		return sess.commitOutcome, false
+	}
+	sess.partialCommitHooks[key] = struct{}{}
+	return sess.commitOutcome, true
 }
 
 // End closes any active session on the current goroutine and clears the session binding.
